@@ -6,7 +6,7 @@ answers every batch with its orders for the next bar's open.
 Core (inherited from v1/v2): an EMA trend scale (fast 40 / slow 195 on
 closes) with a volatility-scaled deadband and hold-in-neutral hysteresis,
 so it rides multi-hour trends, sits flat through downtrends, and does not
-churn in chop. Position moves toward its target in $400 steps, one order
+churn in chop. Position moves toward its target in $300 steps, one order
 per bar, which keeps constant-product impact tiny. A tiered drawdown
 brake caps exposure while equity sits below its peak (2/3 beyond 1.5%
 drawdown, 1/3 beyond that, flat beyond 2%), releasing as the drawdown
@@ -18,7 +18,7 @@ robustness suite of cold blocks, a sign-flipped mirror, sliding windows
 and block bootstrap):
   - Trough entry: while the slow spread is still negative, a bounce of
     50-120 bps off the 120-bar low (low at least 5 bars old, short
-    momentum up, price above the 10-bar EMA) opens a half-size position
+    momentum up, price above the 10-bar EMA) opens a 60%-size position
     guarded by a tight 35 bps trailing stop. It scales to full size when
     the 60-bar return confirms while price is still near the low, and is
     promoted by the main trend signal. A second leg after a profitable
@@ -51,7 +51,7 @@ MIN_NOTIONAL = 100_000_000  # $100 in raw quote units
 FAST = 40
 SLOW = 195
 WARMUP = 181            # bars before the main trend state can flip
-STEP = 400_000_000      # $400 per bar toward the target
+STEP = 300_000_000      # $300 per bar toward the target
 TRADE_THRESH = 100_000_000
 UP_DB_X100 = 400        # up deadband = 4.00 x rolling volatility
 DOWN_DB_X100 = 85       # down deadband = 0.85 x rolling volatility
@@ -80,6 +80,7 @@ EARLY_TRAIL_BPS = 35    # trough-leg trailing stop
 # --- fade exit ---
 FADE_EXIT_X100 = 325    # exit when spread < 3.25 x volatility ...
 FADE_PROFIT_BPS = 400   # ... once the position is up at least this much
+FADE_SUSTAIN_BARS = 60  # ... sustained for this many consecutive bars (mature profit only)
 
 # --- trough entry ---
 FAST2 = 10              # confirmation EMA for trough entries
@@ -93,7 +94,7 @@ EARLY_MOM_BPS = 20      # 30-bar momentum required (first leg)
 EARLY_MOM_WIN = 30
 EARLY_MOM2_BPS = 10     # 15-bar momentum required (second leg)
 EARLY_MOM2_WIN = 15
-EARLY_FRAC = 500        # first-leg size (permille of equity)
+EARLY_FRAC = 600        # first-leg size (permille of equity)
 EARLY_FRAC2 = 1000      # second-leg size after a profitable exit
 EARLY_MAX = 2           # at most two trough legs per window
 EARLY_COOLDOWN = 240    # bars to wait after a trough leg stops out
@@ -123,6 +124,7 @@ class Bot:
         self.early_scaled = False
         self.early_cool_until = -1
         self.last_exit_profitable = False
+        self.fade_sustain = 0
 
     def _ema(self, ema, close_scaled, n):
         return ema + (close_scaled - ema) * 2 // (n + 1)
@@ -232,9 +234,15 @@ class Bot:
             target = equity if self.early_scaled else equity * self.early_frac_now // 1000
 
         # fade exit: leave a sufficiently profitable trend once its
-        # spread fades, instead of waiting for a full inversion
-        if self.state == "up" and qty > 0 and cost > 0:
-            if (close * qty * BPS >= cost * 10**7 * (BPS + FADE_PROFIT_BPS)
+        # spread fades, instead of waiting for a full inversion; the
+        # profit must be mature (sustained) so mid-trend spread dips
+        # cannot trigger it
+        if self.state == "up":
+            if qty > 0 and cost > 0 and close * qty * BPS >= cost * 10**7 * (BPS + FADE_PROFIT_BPS):
+                self.fade_sustain += 1
+            else:
+                self.fade_sustain = 0
+            if (qty > 0 and cost > 0 and self.fade_sustain >= FADE_SUSTAIN_BARS
                     and spread_bps * 100 < vol * FADE_EXIT_X100):
                 self.last_exit_profitable = True
                 target = 0
